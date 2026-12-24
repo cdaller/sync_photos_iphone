@@ -9,6 +9,7 @@
 # ///
 import argparse
 import asyncio
+import contextlib
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 import hashlib
@@ -20,6 +21,7 @@ import tempfile
 
 from PIL import ExifTags, Image
 from pillow_heif import register_heif_opener
+from pymobiledevice3.exceptions import ConnectionTerminatedError
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.afc import AfcService
 
@@ -32,6 +34,8 @@ ALLOWED_EXTS = {
 }
 STILL_EXTS = {".heic", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng"}
 EXIF_DATE_TAGS = {"DateTimeOriginal", "DateTimeDigitized", "DateTime"}
+MAX_PULL_ATTEMPTS = 3
+RECONNECT_DELAY_SECONDS = 2
 
 
 def parse_cli_date(value: str, is_end: bool = False) -> datetime:
@@ -117,8 +121,43 @@ async def walk_dcim(afc: AfcService, remote_dir: str = "/DCIM"):
             yield full_path, info
 
 
-async def pull_remote_file(afc: AfcService, remote_path: str, local_path: Path) -> None:
-    await afc.pull(remote_path, str(local_path), progress_bar=False)
+class AfcConnection:
+    """AFC connection to the iPhone that can be re-established after the device drops it."""
+
+    def __init__(self) -> None:
+        self.afc: AfcService | None = None
+
+    async def connect(self) -> None:
+        lockdown = await create_using_usbmux()
+        afc = AfcService(lockdown)
+        await afc.__aenter__()
+        self.afc = afc
+
+    async def close(self) -> None:
+        if self.afc is not None:
+            with contextlib.suppress(Exception):
+                await self.afc.aclose()
+            self.afc = None
+
+    async def reconnect(self) -> None:
+        await self.close()
+        await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+        await self.connect()
+
+
+async def pull_remote_file(conn: AfcConnection, remote_path: str, local_path: Path) -> None:
+    for attempt in range(1, MAX_PULL_ATTEMPTS + 1):
+        try:
+            await conn.afc.pull(remote_path, str(local_path), progress_bar=False)
+            return
+        except ConnectionTerminatedError:
+            if attempt == MAX_PULL_ATTEMPTS:
+                raise
+            print(
+                f"  Connection lost while reading {remote_path}, "
+                f"reconnecting (attempt {attempt + 1}/{MAX_PULL_ATTEMPTS})..."
+            )
+            await conn.reconnect()
 
 
 def collect_local_hashes(scan_dir: Path) -> set[str]:
@@ -180,10 +219,11 @@ async def sync_from_device(
     seen_paths: set[str],
 ) -> None:
     print("1. Connecting to iPhone over USB...")
-    lockdown = await create_using_usbmux()
-    async with AfcService(lockdown) as afc:
+    conn = AfcConnection()
+    await conn.connect()
+    try:
         groups = defaultdict(list)
-        async for remote_path, info in walk_dcim(afc, "/DCIM"):
+        async for remote_path, info in walk_dcim(conn.afc, "/DCIM"):
             p = Path(remote_path)
             if p.suffix.lower() not in ALLOWED_EXTS:
                 continue
@@ -225,7 +265,7 @@ async def sync_from_device(
 
                     filename = Path(remote_path).name
                     tmp_file = tmp_root / filename
-                    await pull_remote_file(afc, remote_path, tmp_file)
+                    await pull_remote_file(conn, remote_path, tmp_file)
 
                     file_hash = sha256_file(tmp_file)
                     if file_hash in known_hashes:
@@ -276,11 +316,13 @@ async def sync_from_device(
                         print(f"Saved: {final_path.relative_to(dest_dir)}")
 
                     new_count += 1
-
-    if not args.dry_run:
-        state["hashes"] = sorted(known_hashes)
-        state["seen_paths"] = sorted(seen_paths)
-        save_state(state_file, state)
+    finally:
+        await conn.close()
+        # Save even after an error, so files already imported are not imported again.
+        if not args.dry_run:
+            state["hashes"] = sorted(known_hashes)
+            state["seen_paths"] = sorted(seen_paths)
+            save_state(state_file, state)
 
     action_word = "Would import" if args.dry_run else "Imported"
     print(
