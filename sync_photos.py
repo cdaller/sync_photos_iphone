@@ -28,6 +28,7 @@ from pymobiledevice3.services.afc import AfcService
 register_heif_opener()
 
 DEFAULT_DEST_DIR = Path.home() / "Pictures" / "iPhone_Archive"
+DEFAULT_FOLDER_FORMAT = "%Y/%m"
 ALLOWED_EXTS = {
     ".heic", ".jpg", ".jpeg", ".png", ".gif",
     ".tif", ".tiff", ".dng", ".mov", ".mp4"
@@ -292,7 +293,7 @@ async def sync_from_device(
                     date_skipped_count += len(staged_items)
                     continue
 
-                target_dir = dest_dir / f"{capture_dt.year:04d}" / f"{capture_dt.month:02d}"
+                target_dir = dest_dir / capture_dt.strftime(args.folder_format)
                 if not args.dry_run:
                     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -303,17 +304,18 @@ async def sync_from_device(
                 for tmp_file, orig_name, ts, file_hash, path_key in staged_items:
                     ext = Path(orig_name).suffix
                     final_path = target_dir / f"{shared_stem}{ext}"
+                    display_path = os.path.join(args.dest, final_path.relative_to(dest_dir))
                     planned_paths.add(final_path)
 
                     if args.dry_run:
                         tmp_file.unlink()
-                        print(f"[DRY RUN] Would save: {final_path}")
+                        print(f"[DRY RUN] Would save: {display_path}")
                     else:
                         shutil.move(str(tmp_file), str(final_path))
                         os.utime(final_path, (ts, ts))
                         known_hashes.add(file_hash)
                         seen_paths.add(path_key)
-                        print(f"Saved: {final_path}")
+                        print(f"Saved: {display_path}")
 
                     new_count += 1
     finally:
@@ -333,12 +335,11 @@ async def sync_from_device(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Sync iPhone photos & Live Photos over USB into YYYY/MM folders."
+        description="Sync iPhone photos & Live Photos over USB into date folders."
     )
     parser.add_argument(
         "--dest",
-        type=Path,
-        default=DEFAULT_DEST_DIR,
+        default=str(DEFAULT_DEST_DIR),
         help=f"Destination archive directory (default: {DEFAULT_DEST_DIR})",
     )
     parser.add_argument(
@@ -371,6 +372,15 @@ def main() -> None:
         help="Remove hashes from .sync_state.json for files no longer present in --dest.",
     )
     parser.add_argument(
+        "--folder-format",
+        default=DEFAULT_FOLDER_FORMAT,
+        help=(
+            "strftime format for the folders below --dest, built from the capture date; "
+            "'/' creates subfolders, an empty string stores all files directly in --dest "
+            f"(default: {DEFAULT_FOLDER_FORMAT.replace('%', '%%')})."
+        ),
+    )
+    parser.add_argument(
         "--offline-only",
         action="store_true",
         help="Run --scan-existing and/or --prune-state without connecting to an iPhone.",
@@ -380,7 +390,11 @@ def main() -> None:
     if args.date_from and args.date_to and args.date_from > args.date_to:
         parser.error("--date-from cannot be later than --date-to.")
 
-    dest_dir: Path = args.dest.expanduser().resolve()
+    sample_folder = Path(datetime(2000, 1, 1).strftime(args.folder_format))
+    if sample_folder.is_absolute() or ".." in sample_folder.parts:
+        parser.error("--folder-format must be a relative path without '..'.")
+
+    dest_dir: Path = Path(args.dest).expanduser().resolve()
     state_file = dest_dir / ".sync_state.json"
 
     if not args.dry_run:

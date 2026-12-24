@@ -1,6 +1,6 @@
 # sync_photos
 
-Copies photos and videos from an iPhone over USB into a local archive sorted into `YYYY/MM` folders. Live Photos (the still image and its video) stay together under the same name, and files that were already imported are skipped.
+Copies photos and videos from an iPhone over USB into a local archive sorted into date folders (`YYYY/MM` by default). Live Photos (the still image and its video) stay together under the same name, and files that were already imported are skipped.
 
 ## Requirements
 
@@ -27,6 +27,9 @@ Examples:
 # Import only photos taken in 2026 into a custom folder
 ./sync_photos.py --dest /Volumes/Photos/iPhone --date-from 2026-01-01 --date-to 2026-12-31
 
+# Use one folder per day: 2026/11/24/
+./sync_photos.py --folder-format "%Y/%m/%d"
+
 # Index an existing photo collection so its files are not imported again (no iPhone needed)
 ./sync_photos.py --scan-existing ~/Pictures/OldPhotos --offline-only
 
@@ -41,6 +44,7 @@ Examples:
 | `--dest DIR` | Archive folder. Default: `~/Pictures/iPhone_Archive`. |
 | `--date-from YYYY-MM-DD` | Only import photos taken on or after this date. |
 | `--date-to YYYY-MM-DD` | Only import photos taken on or before this date. |
+| `--folder-format FMT` | Folder structure below `--dest`, built from the capture date. Default: `%Y/%m`. See [Folder format](#folder-format). |
 | `--dry-run` | Show what would be done without writing any files or the state file. |
 | `--scan-existing [DIR]` | Hash the files in `DIR` (default: `--dest`) and record them as already imported. |
 | `--prune-state` | Remove hashes of files that are no longer in `--dest` from the state file. |
@@ -52,7 +56,28 @@ Examples:
 2. **Group Live Photos.** Files in the same folder with the same base name (e.g. `IMG_0001.HEIC` + `IMG_0001.MOV`) form one group. The still image is the group's primary file.
 3. **Skip duplicates.** Each file is first looked up by its device path and size. If that is unknown, the file is downloaded and its SHA-256 hash is compared with the hashes of all files imported before.
 4. **Find the date.** The capture date comes from the EXIF data of the primary file (`DateTimeOriginal`, `DateTimeDigitized`, `DateTime`). If there is none, the file's modification time on the device is used. With a date filter, groups whose modification time is more than 2 days outside the range are skipped before downloading.
-5. **Save.** Files go to `<dest>/YYYY/MM/` with their original names and modification times. If a name already exists, all files of the group get the same suffix (`IMG_0001_1.HEIC`, `IMG_0001_1.MOV`).
+5. **Save.** Files go to `<dest>/<folder-format>/` with their original names and modification times. If a name already exists, all files of the group get the same suffix (`IMG_0001_1.HEIC`, `IMG_0001_1.MOV`).
+
+## Folder format
+
+`--folder-format` takes a Python [`strftime`](https://docs.python.org/3/library/datetime.html#strftime-and-strptime-format-codes) format string that is filled in with the capture date. A `/` creates subfolders below `--dest`.
+
+| `--folder-format` | Example folder |
+|---|---|
+| `%Y/%m` *(default)* | `2026/11/` |
+| `%Y/%m/%d` | `2026/11/24/` |
+| `%Y/%Y-%m` | `2026/2026-11/` |
+| `%Y-%m-%d` | `2026-11-24/` |
+| `fotos_%Y-%m` | `fotos_2026-11/` |
+| `%Y/fotos_%Y-%m` | `2026/fotos_2026-11/` |
+| `%Y/%m - %B` | `2026/11 - November/` (month name follows the system language) |
+| `""` | all files directly in `--dest` |
+
+Text that is not a placeholder is copied as is; write `%%` for a literal `%`.
+
+Common placeholders: `%Y` year, `%m` month (01–12), `%d` day, `%B`/`%b` full/short month name, `%j` day of the year, `%V` ISO week number.
+
+Absolute paths and `..` are rejected, so files always stay inside `--dest`. Changing the format later does not move files that are already in the archive. The duplicate check uses file hashes, not paths, so nothing is imported twice.
 
 ## State file
 
