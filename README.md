@@ -56,7 +56,16 @@ Examples:
 2. **Group Live Photos.** Files in the same folder with the same base name (e.g. `IMG_0001.HEIC` + `IMG_0001.MOV`) form one group. The still image is the group's primary file.
 3. **Skip duplicates.** Each file is first looked up by its device path and size. If that is unknown, the file is downloaded and its SHA-256 hash is compared with the hashes of all files imported before.
 4. **Find the date.** The capture date comes from the EXIF data of the primary file (`DateTimeOriginal`, `DateTimeDigitized`, `DateTime`). If there is none, the file's modification time on the device is used. With a date filter, groups whose modification time is more than 2 days outside the range are skipped before downloading.
-5. **Save.** Files go to `<dest>/<folder-format>/` with their original names and modification times. If a name already exists, all files of the group get the same suffix (`IMG_0001_1.HEIC`, `IMG_0001_1.MOV`).
+5. **Save.** Files go to `<dest>/<folder-format>/` with their original names and modification times. If a file with the same name (or a `_1`, `_2`, … variant) already exists and has the same content, the file is not copied again, only recorded in the state. If a name exists with different content, all files of the group get the same suffix (`IMG_0001_1.HEIC`, `IMG_0001_1.MOV`).
+
+## Stopping a sync
+
+A sync can be stopped at any time:
+
+- **Ctrl-C, `kill`, closing the terminal** (SIGINT, SIGTERM, SIGHUP): the script stops cleanly and saves the state of all files imported so far.
+- **`kill -9`, crash, power loss**: the state is also saved every 10 seconds during the sync, so at most the last few seconds are missing. On the next run those files are recognised as already in the archive by their content.
+
+The state file is written to a temporary file first and then swapped in, so it is never left half-written.
 
 ## Folder format
 
@@ -100,7 +109,7 @@ Absolute paths and `..` are rejected, so files always stay inside `--dest`. Chan
 - `local_path`: where the file is in the archive, relative to `--dest`. Files indexed by `--scan-existing` from outside `--dest` have an absolute path. `null` means unknown (hashes converted from the old format).
 - `device_paths`: the iPhone files with this hash and their size in bytes. Files whose path and size are listed here are skipped without downloading. A duplicate on the iPhone adds its path to the existing entry.
 
-Deleting the state file causes all files on the iPhone to be downloaded and hashed again. Without it, files that are already in the archive are imported a second time, unless you run `--scan-existing` first.
+Deleting the state file causes all files on the iPhone to be downloaded and hashed again. Files that are already in the archive under their original name are recognised by their content and not copied again. Files that were renamed or moved in the archive are imported a second time, unless you run `--scan-existing` first.
 
 `--prune-state` removes the entries (with their device paths) of files that are no longer in `--dest` and updates `local_path` for files that were moved within `--dest`.
 

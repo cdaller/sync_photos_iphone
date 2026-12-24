@@ -17,7 +17,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import sys
 import tempfile
+import time as time_module
 
 from PIL import ExifTags, Image
 from pillow_heif import register_heif_opener
@@ -39,6 +42,7 @@ MAX_PULL_ATTEMPTS = 3
 RECONNECT_DELAY_SECONDS = 2
 # Version of the .sync_state.json format. Increase it on format changes and add a migration in SyncState.load.
 STATE_VERSION = 2
+STATE_SAVE_INTERVAL_SECONDS = 10
 
 
 def parse_cli_date(value: str, is_end: bool = False) -> datetime:
@@ -86,7 +90,13 @@ class SyncState:
 
     def save(self, state_file: Path) -> None:
         data = {"version": STATE_VERSION, "files": dict(sorted(self.files.items()))}
-        state_file.write_text(json.dumps(data, indent=2))
+        # Write to a temporary file and swap it in, so the state file is never left half-written.
+        tmp_file = state_file.with_name(state_file.name + ".tmp")
+        with tmp_file.open("w") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, state_file)
 
     def has_hash(self, file_hash: str) -> bool:
         return file_hash in self.files
@@ -140,6 +150,18 @@ def get_capture_date(file_path: Path, fallback_ts: float) -> datetime:
     except Exception:
         pass
     return datetime.fromtimestamp(fallback_ts)
+
+
+def find_identical_file(target_dir: Path, stem: str, ext: str, file_hash: str) -> Path | None:
+    """Return an existing file named stem.ext, stem_1.ext, ... in target_dir with the same hash."""
+    candidate = target_dir / f"{stem}{ext}"
+    counter = 1
+    while candidate.exists():
+        if sha256_file(candidate) == file_hash:
+            return candidate
+        candidate = target_dir / f"{stem}_{counter}{ext}"
+        counter += 1
+    return None
 
 
 def unique_group_stem(
@@ -279,8 +301,15 @@ async def sync_from_device(
     state: SyncState,
 ) -> None:
     print("1. Connecting to iPhone over USB...")
+    # Stop on SIGTERM/SIGHUP the same way as on Ctrl-C, so the state is saved.
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, main_task.cancel)
+
     conn = AfcConnection()
     await conn.connect()
+    last_save = time_module.monotonic()
     try:
         groups = defaultdict(list)
         async for remote_path, info in walk_dcim(conn.afc, "/DCIM"):
@@ -357,8 +386,36 @@ async def sync_from_device(
                     target_dir.mkdir(parents=True, exist_ok=True)
 
                 base_stem = Path(primary_remote).stem
+
+                # Files already in the archive under the same name (or a _N variant) are not copied again.
+                matched_stem = None
+                remaining_items = []
+                for item in staged_items:
+                    tmp_file, remote_path, _, file_hash, size = item
+                    ext = Path(remote_path).suffix
+                    existing = find_identical_file(target_dir, base_stem, ext, file_hash)
+                    if existing is None:
+                        remaining_items.append(item)
+                        continue
+                    tmp_file.unlink()
+                    if not args.dry_run:
+                        state.add_file(file_hash, archive_path(existing, dest_dir))
+                        state.add_device_path(file_hash, remote_path, size)
+                    print(f"Already in archive: {os.path.join(args.dest, existing.relative_to(dest_dir))}")
+                    matched_stem = existing.stem
+                    dup_count += 1
+                staged_items = remaining_items
+                if not staged_items:
+                    continue
+
                 group_exts = [Path(fn).suffix for _, fn, _, _, _ in staged_items]
-                shared_stem = unique_group_stem(target_dir, base_stem, group_exts, planned_paths)
+                # Keep the remaining files of a Live Photo next to the matched one, if that name is free.
+                if matched_stem is not None and unique_group_stem(
+                    target_dir, matched_stem, group_exts, planned_paths
+                ) == matched_stem:
+                    shared_stem = matched_stem
+                else:
+                    shared_stem = unique_group_stem(target_dir, base_stem, group_exts, planned_paths)
 
                 for tmp_file, remote_path, ts, file_hash, size in staged_items:
                     ext = Path(remote_path).suffix
@@ -377,6 +434,10 @@ async def sync_from_device(
                         print(f"Saved: {display_path}")
 
                     new_count += 1
+
+                if not args.dry_run and time_module.monotonic() - last_save >= STATE_SAVE_INTERVAL_SECONDS:
+                    state.save(state_file)
+                    last_save = time_module.monotonic()
     finally:
         await conn.close()
         # Save even after an error, so files already imported are not imported again.
@@ -476,9 +537,12 @@ def main() -> None:
     if args.offline_only:
         return
 
-    asyncio.run(
-        sync_from_device(args, dest_dir, state_file, state)
-    )
+    try:
+        asyncio.run(sync_from_device(args, dest_dir, state_file, state))
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        saved = "" if args.dry_run else " The state of all files imported so far was saved."
+        print(f"\nSync stopped.{saved}")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
