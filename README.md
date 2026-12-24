@@ -38,6 +38,10 @@ Examples:
 ./sync_photos.py --rescan
 ```
 
+## Window
+
+For use without a terminal, double-click **`Sync iPhone Photos.command`** in Finder (or run `./sync_photos_gui.py`). The window lets you pick the archive folder, an optional date range, the folder structure and a preview mode, shows the progress, and has a Stop button. The maintenance runs (`--rescan`, `--scan-existing`) are under "Advanced". The last settings are remembered in `~/Library/Application Support/sync_photos/gui_settings.json`.
+
 ## Options
 
 | Option | Description |
