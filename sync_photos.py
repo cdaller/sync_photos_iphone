@@ -24,7 +24,7 @@ import time as time_module
 
 from PIL import ExifTags, Image
 from pillow_heif import register_heif_opener
-from pymobiledevice3.exceptions import ConnectionTerminatedError
+from pymobiledevice3.exceptions import AfcException, ConnectionTerminatedError
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.afc import AfcService
 
@@ -36,6 +36,10 @@ ALLOWED_EXTS = {
     ".heic", ".jpg", ".jpeg", ".png", ".gif",
     ".tif", ".tiff", ".dng", ".mov", ".mp4"
 }
+# Edits made in Photos or apps like Hipstamatic leave the original in /DCIM untouched and store the
+# edited version as <MUTATIONS_ROOT>/<folder>/<stem>/Adjustments/FullSizeRender.<ext>.
+MUTATIONS_ROOT = "/PhotoData/Mutations/DCIM"
+EDITED_SUFFIX = "_edited"
 STILL_EXTS = {".heic", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng"}
 EXIF_DATE_TAGS = {"DateTimeOriginal", "DateTimeDigitized", "DateTime"}
 MAX_PULL_ATTEMPTS = 3
@@ -198,6 +202,25 @@ async def walk_dcim(afc: AfcService, remote_dir: str = "/DCIM"):
             yield full_path, info
 
 
+async def walk_edits(afc: AfcService):
+    """Yield (original folder, original stem, remote path, info) for each edited version on the device."""
+    try:
+        folders = await afc.listdir(MUTATIONS_ROOT)
+    except AfcException:
+        return
+    for folder in folders:
+        for stem in await afc.listdir(f"{MUTATIONS_ROOT}/{folder}"):
+            adjustments_dir = f"{MUTATIONS_ROOT}/{folder}/{stem}/Adjustments"
+            try:
+                names = await afc.listdir(adjustments_dir)
+            except AfcException:
+                continue
+            for name in names:
+                if Path(name).stem == "FullSizeRender" and Path(name).suffix.lower() in ALLOWED_EXTS:
+                    remote_path = f"{adjustments_dir}/{name}"
+                    yield f"/DCIM/{folder}", stem, remote_path, await afc.stat(remote_path)
+
+
 class AfcConnection:
     """AFC connection to the iPhone that can be re-established after the device drops it."""
 
@@ -331,10 +354,16 @@ async def sync_from_device(
             group_key = (str(p.parent), p.stem.upper())
             groups[group_key].append((remote_path, info))
 
+        edits = defaultdict(list)
+        async for folder, stem, remote_path, info in walk_edits(conn.afc):
+            edits[(folder, stem.upper())].append((remote_path, info))
+
         new_count = 0
         dup_count = 0
         date_skipped_count = 0
         planned_paths: set[Path] = set()
+        # Device path of an original -> its file in the archive (or planned file in a dry run) from this run.
+        original_locations: dict[str, Path] = {}
 
         mtime_min = (args.date_from - timedelta(days=2)).timestamp() if args.date_from else None
         mtime_max = (args.date_to + timedelta(days=2)).timestamp() if args.date_to else None
@@ -414,6 +443,7 @@ async def sync_from_device(
                         state.add_file(file_hash, archive_path(existing, dest_dir))
                         state.add_device_path(file_hash, remote_path, size)
                     print(f"Already in archive: {os.path.join(args.dest, existing.relative_to(dest_dir))}")
+                    original_locations[remote_path] = existing
                     matched_stem = existing.stem
                     dup_count += 1
                 staged_items = remaining_items
@@ -434,6 +464,7 @@ async def sync_from_device(
                     final_path = target_dir / f"{shared_stem}{ext}"
                     display_path = os.path.join(args.dest, final_path.relative_to(dest_dir))
                     planned_paths.add(final_path)
+                    original_locations[remote_path] = final_path
 
                     if args.dry_run:
                         tmp_file.unlink()
@@ -444,6 +475,86 @@ async def sync_from_device(
                         state.add_file(file_hash, archive_path(final_path, dest_dir))
                         state.add_device_path(file_hash, remote_path, size)
                         print(f"Saved: {display_path}")
+
+                    new_count += 1
+
+                if not args.dry_run and time_module.monotonic() - last_save >= STATE_SAVE_INTERVAL_SECONDS:
+                    state.save(state_file)
+                    last_save = time_module.monotonic()
+
+            print(f"3. {mode_label}Processing edited versions (Photos, Hipstamatic, ...)...")
+
+            def locate_original(remote_path: str, info: dict) -> Path | None:
+                if remote_path in original_locations:
+                    return original_locations[remote_path]
+                file_hash = state.seen.get((remote_path, int(info.get("st_size", 0))))
+                local_path = state.files[file_hash]["local_path"] if file_hash else None
+                if local_path is None or Path(local_path).is_absolute():
+                    return None  # unknown, or outside the archive (--scan-existing)
+                path = dest_dir / local_path
+                return path if path.exists() else None
+
+            for group_key, edit_items in sorted(edits.items()):
+                originals = sorted(
+                    groups.get(group_key, []),
+                    key=lambda x: (Path(x[0]).suffix.lower() not in STILL_EXTS, x[0]),
+                )
+                original = next(
+                    (loc for loc in (locate_original(r, i) for r, i in originals) if loc), None
+                )
+                if original is None:
+                    continue  # original not imported (outside date range, or not on the device)
+
+                if (args.date_from or args.date_to) and original.exists():
+                    capture_dt = get_capture_date(original, original.stat().st_mtime)
+                    if (args.date_from and capture_dt < args.date_from) or (
+                        args.date_to and capture_dt > args.date_to
+                    ):
+                        date_skipped_count += len(edit_items)
+                        continue
+
+                for remote_path, info in edit_items:
+                    size = int(info.get("st_size", 0))
+                    if (remote_path, size) in state.seen:
+                        dup_count += 1
+                        continue
+
+                    ext = Path(remote_path).suffix
+                    final_path = original.parent / f"{original.stem}{EDITED_SUFFIX}{ext}"
+                    display_path = os.path.join(args.dest, final_path.relative_to(dest_dir))
+                    tmp_file = tmp_root / final_path.name
+                    await pull_remote_file(conn, remote_path, tmp_file)
+                    file_hash = sha256_file(tmp_file)
+
+                    if state.has_hash(file_hash) or (
+                        final_path.exists() and sha256_file(final_path) == file_hash
+                    ):
+                        tmp_file.unlink()
+                        if not args.dry_run:
+                            if not state.has_hash(file_hash):
+                                state.add_file(file_hash, archive_path(final_path, dest_dir))
+                            state.add_device_path(file_hash, remote_path, size)
+                        dup_count += 1
+                        continue
+
+                    replacing = final_path.exists()
+                    if args.dry_run:
+                        tmp_file.unlink()
+                        print(f"[DRY RUN] Would {'replace' if replacing else 'save'}: {display_path}")
+                    else:
+                        # A re-edit replaces the previous edited version and its state entry.
+                        old_local_path = archive_path(final_path, dest_dir)
+                        for old_hash in [
+                            h for h, e in state.files.items() if e["local_path"] == old_local_path
+                        ]:
+                            state.remove(old_hash)
+                        final_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(tmp_file), str(final_path))
+                        ts = parse_mtime(info)
+                        os.utime(final_path, (ts, ts))
+                        state.add_file(file_hash, old_local_path)
+                        state.add_device_path(file_hash, remote_path, size)
+                        print(f"{'Replaced' if replacing else 'Saved'}: {display_path}")
 
                     new_count += 1
 

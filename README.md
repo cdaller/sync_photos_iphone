@@ -1,6 +1,6 @@
 # sync_photos
 
-Copies photos and videos from an iPhone over USB into a local archive sorted into date folders (`YYYY/MM` by default). Live Photos (the still image and its video) stay together under the same name, and files that were already imported are skipped.
+Copies photos and videos from an iPhone over USB into a local archive sorted into date folders (`YYYY/MM` by default). Live Photos (the still image and its video) stay together under the same name, edited versions (Photos app, Hipstamatic, …) are saved next to their original, and files that were already imported are skipped.
 
 ## Requirements
 
@@ -59,6 +59,23 @@ Examples:
 3. **Skip duplicates.** Each file is first looked up by its device path and size. If that is unknown, the file is downloaded and its SHA-256 hash is compared with the hashes of all files imported before.
 4. **Find the date.** The capture date comes from the EXIF data of the primary file (`DateTimeOriginal`, `DateTimeDigitized`, `DateTime`). If there is none, the file's modification time on the device is used. With a date filter, groups whose modification time is more than 2 days outside the range are skipped before downloading.
 5. **Save.** Files go to `<dest>/<folder-format>/` with their original names and modification times. If a file with the same name (or a `_1`, `_2`, … variant) already exists and has the same content, the file is not copied again, only recorded in the state. If a name exists with different content, all files of the group get the same suffix (`IMG_0001_1.HEIC`, `IMG_0001_1.MOV`).
+
+## Edited photos
+
+Edits made in the Photos app or in apps like Hipstamatic do not change the file in `/DCIM`. The original stays untouched, and iOS stores the edited version separately in `/PhotoData/Mutations/DCIM/<folder>/<name>/Adjustments/FullSizeRender.<ext>`.
+
+The script copies both: the original under its own name and the edited version next to it with `_edited` added:
+
+```
+2026/12/IMG_9885.JPG          original
+2026/12/IMG_9885_edited.jpg   with Hipstamatic filter
+```
+
+- Edited Live Photos also get their edited video (`IMG_xxxx_edited.mov`).
+- The edited version always goes into the folder of its original, also when the photo was edited after the original was synced, or when the original got a `_1` name.
+- If a photo is edited again after a sync, the next sync replaces `_edited` with the new version.
+- Reverting an edit on the iPhone does not delete `_edited` from the archive.
+- The edit settings (`Adjustments.plist`) are not copied; only the editing app can read them.
 
 ## Stopping a sync
 
