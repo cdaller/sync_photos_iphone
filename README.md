@@ -33,8 +33,9 @@ Examples:
 # Index an existing photo collection so its files are not imported again (no iPhone needed)
 ./sync_photos.py --scan-existing ~/Pictures/OldPhotos
 
-# Forget files that were deleted from the archive, so they can be imported again
-./sync_photos.py --prune-state
+# Update the state after adding, moving or deleting files in the archive
+# (deleted files can then be imported again)
+./sync_photos.py --rescan
 ```
 
 ## Options
@@ -46,10 +47,10 @@ Examples:
 | `--date-to YYYY-MM-DD` | Only import photos taken on or before this date. |
 | `--folder-format FMT` | Folder structure below `--dest`, built from the capture date. Default: `%Y/%m`. See [Folder format](#folder-format). |
 | `--dry-run` | Show what would be done without writing any files or the state file. |
-| `--scan-existing [DIR]` | Hash the files in `DIR` (default: `--dest`) and record them as already imported. Does not sync. |
-| `--prune-state` | Remove entries of files that are no longer in `--dest` from the state file. Does not sync. |
+| `--rescan` | Bring the state file in line with the files in `--dest`: add new files, remove deleted ones, update moved ones. Does not sync. |
+| `--scan-existing DIR` | Record the photos in `DIR`, a folder outside `--dest`, so they are not imported from the iPhone. Does not sync. |
 
-`--scan-existing` and `--prune-state` are maintenance runs: they work without the iPhone and exit afterwards. Run the script again without them to sync.
+`--rescan` and `--scan-existing` are maintenance runs: they work without the iPhone and exit afterwards. Run the script again without them to sync.
 
 ## How it works
 
@@ -110,9 +111,9 @@ Absolute paths and `..` are rejected, so files always stay inside `--dest`. Chan
 - `local_path`: where the file is in the archive, relative to `--dest`. Files indexed by `--scan-existing` from outside `--dest` have an absolute path. `null` means unknown (hashes converted from the old format).
 - `device_paths`: the iPhone files with this hash and their size in bytes. Files whose path and size are listed here are skipped without downloading. A duplicate on the iPhone adds its path to the existing entry.
 
-Deleting the state file causes all files on the iPhone to be downloaded and hashed again. Files that are already in the archive under their original name are recognised by their content and not copied again. Files that were renamed or moved in the archive are imported a second time, unless you run `--scan-existing` first.
+Deleting the state file causes all files on the iPhone to be downloaded and hashed again. Files that are already in the archive under their original name are recognised by their content and not copied again. Files that were renamed or moved in the archive are imported a second time, unless you run `--rescan` first.
 
-`--prune-state` removes the entries (with their device paths) of files that are no longer in `--dest` and updates `local_path` for files that were moved within `--dest`.
+`--rescan` adds files in `--dest` that are not in the state yet, removes the entries (with their device paths) of files that are no longer in `--dest`, and updates `local_path` for files that were moved within `--dest`. Entries from `--scan-existing` (absolute paths outside `--dest`) are kept as long as their file exists.
 
 `version` is the format version of the file. An older version is converted automatically; a newer one (written by a newer script) stops the script with an error instead of being overwritten.
 

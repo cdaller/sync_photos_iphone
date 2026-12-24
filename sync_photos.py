@@ -257,41 +257,47 @@ def archive_path(file_path: Path, dest_dir: Path) -> str:
     return str(file_path)
 
 
-def scan_existing_archive(
-    scan_dir: Path, dest_dir: Path, state: SyncState, dry_run: bool
-) -> int:
-    print(f"Scanning existing archive at {scan_dir}...")
+def scan_existing_folder(scan_dir: Path, state: SyncState, dry_run: bool) -> int:
+    """Record files from a folder outside the archive, so they are not imported from the iPhone."""
+    print(f"Scanning {scan_dir}...")
     found_hashes = collect_local_hashes(scan_dir)
-    new_hashes = [h for h in found_hashes if not state.has_hash(h)]
-    for file_hash, file_path in found_hashes.items():
-        entry = state.files.get(file_hash)
-        if entry is None or entry["local_path"] is None:
-            state.add_file(file_hash, archive_path(file_path, dest_dir))
+    new_hashes = {h: path for h, path in found_hashes.items() if not state.has_hash(h)}
+    if not dry_run:
+        for file_hash, file_path in new_hashes.items():
+            state.add_file(file_hash, str(file_path))
 
     prefix = "[DRY RUN] Would index" if dry_run else "Indexed"
     print(f"{prefix} {len(new_hashes)} new unique files from {scan_dir}.")
     return len(new_hashes)
 
 
-def prune_state_hashes(dest_dir: Path, state: SyncState, dry_run: bool) -> int:
-    print(f"Pruning state against files currently in {dest_dir}...")
+def rescan_archive(dest_dir: Path, state: SyncState, dry_run: bool) -> None:
+    """Bring the state in line with the files currently in the archive."""
+    print(f"Rescanning archive at {dest_dir}...")
     active_hashes = collect_local_hashes(dest_dir)
-    stale_hashes = [h for h in state.files if h not in active_hashes]
 
-    prefix = "[DRY RUN] Would prune" if dry_run else "Pruned"
-    print(
-        f"{prefix} {len(stale_hashes)} deleted file hashes "
-        f"(keeping {len(state.files) - len(stale_hashes)} active hashes)."
-    )
+    added = [h for h in active_hashes if not state.has_hash(h)]
+    moved = []
+    removed = []
+    for file_hash, entry in state.files.items():
+        if file_hash in active_hashes:
+            if entry["local_path"] != archive_path(active_hashes[file_hash], dest_dir):
+                moved.append(file_hash)
+            continue
+        local_path = entry["local_path"]
+        # Entries from --scan-existing point outside the archive: keep them while the file exists.
+        if local_path is not None and Path(local_path).is_absolute() and Path(local_path).exists():
+            continue
+        removed.append(file_hash)
 
     if not dry_run:
-        for file_hash in stale_hashes:
+        for file_hash in removed:
             state.remove(file_hash)
-        for file_hash, file_path in active_hashes.items():
-            if file_hash in state.files:
-                state.add_file(file_hash, archive_path(file_path, dest_dir))
+        for file_hash in added + moved:
+            state.add_file(file_hash, archive_path(active_hashes[file_hash], dest_dir))
 
-    return len(stale_hashes)
+    counts = f"{len(added)} new, {len(removed)} deleted, {len(moved)} moved files"
+    print(f"[DRY RUN] Would update state: {counts}." if dry_run else f"Updated state: {counts}.")
 
 
 async def sync_from_device(
@@ -478,21 +484,20 @@ def main() -> None:
         help="Preview changes without modifying files or .sync_state.json.",
     )
     parser.add_argument(
-        "--scan-existing",
-        type=Path,
-        nargs="?",
-        const=DEFAULT_DEST_DIR,
+        "--rescan",
+        action="store_true",
         help=(
-            "Hash existing local photos (defaults to --dest if no path given) to prevent "
-            "re-importing. Does not connect to the iPhone."
+            "Bring .sync_state.json in line with the files in --dest: add new files, remove "
+            "deleted ones, update moved ones. Does not connect to the iPhone."
         ),
     )
     parser.add_argument(
-        "--prune-state",
-        action="store_true",
+        "--scan-existing",
+        type=Path,
+        metavar="DIR",
         help=(
-            "Remove entries from .sync_state.json for files no longer present in --dest. "
-            "Does not connect to the iPhone."
+            "Record the photos in DIR, a folder outside --dest, so they are not imported "
+            "from the iPhone. Does not connect to the iPhone."
         ),
     )
     parser.add_argument(
@@ -519,21 +524,20 @@ def main() -> None:
     if not args.dry_run:
         dest_dir.mkdir(parents=True, exist_ok=True)
 
+    scan_dir = args.scan_existing.expanduser().resolve() if args.scan_existing else None
+    if scan_dir is not None and scan_dir.is_relative_to(dest_dir):
+        parser.error("--scan-existing is for folders outside --dest; use --rescan for --dest.")
+
     state = SyncState.load(state_file)
 
-    if args.prune_state:
-        prune_state_hashes(dest_dir, state, args.dry_run)
+    if args.rescan:
+        rescan_archive(dest_dir, state, args.dry_run)
 
-    if args.scan_existing is not None:
-        scan_target = (
-            dest_dir
-            if args.scan_existing == DEFAULT_DEST_DIR
-            else args.scan_existing.expanduser().resolve()
-        )
-        scan_existing_archive(scan_target, dest_dir, state, args.dry_run)
+    if scan_dir is not None:
+        scan_existing_folder(scan_dir, state, args.dry_run)
 
-    # --prune-state and --scan-existing are maintenance runs and do not sync from the iPhone.
-    if args.prune_state or args.scan_existing is not None:
+    # --rescan and --scan-existing are maintenance runs and do not sync from the iPhone.
+    if args.rescan or scan_dir is not None:
         if not args.dry_run:
             state.save(state_file)
         return
