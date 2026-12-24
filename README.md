@@ -97,6 +97,7 @@ Absolute paths and `..` are rejected, so files always stay inside `--dest`. Chan
 ```json
 {
   "version": 2,
+  "last_sync": "2026-12-24T12:45:41+01:00",
   "files": {
     "3f9a…c21e": {
       "local_path": "2026/11/IMG_9803.HEIC",
@@ -108,6 +109,7 @@ Absolute paths and `..` are rejected, so files always stay inside `--dest`. Chan
 }
 ```
 
+- `last_sync`: local time when the last sync from the iPhone completed. Dry runs, interrupted syncs and maintenance runs (`--rescan`, `--scan-existing`) do not change it.
 - `local_path`: where the file is in the archive, relative to `--dest`. Files indexed by `--scan-existing` from outside `--dest` have an absolute path. `null` means unknown (hashes converted from the old format).
 - `device_paths`: the iPhone files with this hash and their size in bytes. Files whose path and size are listed here are skipped without downloading. A duplicate on the iPhone adds its path to the existing entry.
 

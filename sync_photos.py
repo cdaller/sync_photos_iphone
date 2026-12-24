@@ -58,8 +58,10 @@ def parse_cli_date(value: str, is_end: bool = False) -> datetime:
 class SyncState:
     """Imported files keyed by SHA-256 hash, with their archive path and the iPhone paths they came from."""
 
-    def __init__(self, files: dict[str, dict]) -> None:
+    def __init__(self, files: dict[str, dict], last_sync: str | None = None) -> None:
         self.files = files
+        # Local time (ISO 8601) when the last sync from the iPhone completed.
+        self.last_sync = last_sync
         # Index (device path, size) -> hash, to skip known files without downloading them.
         self.seen = {
             (d["path"], d["size"]): file_hash
@@ -86,10 +88,14 @@ class SyncState:
                 "version": 2,
                 "files": {h: {"local_path": None, "device_paths": []} for h in data.get("hashes", [])},
             }
-        return cls(data["files"])
+        return cls(data["files"], data.get("last_sync"))
 
     def save(self, state_file: Path) -> None:
-        data = {"version": STATE_VERSION, "files": dict(sorted(self.files.items()))}
+        data = {
+            "version": STATE_VERSION,
+            "last_sync": self.last_sync,
+            "files": dict(sorted(self.files.items())),
+        }
         # Write to a temporary file and swap it in, so the state file is never left half-written.
         tmp_file = state_file.with_name(state_file.name + ".tmp")
         with tmp_file.open("w") as f:
@@ -444,6 +450,9 @@ async def sync_from_device(
                 if not args.dry_run and time_module.monotonic() - last_save >= STATE_SAVE_INTERVAL_SECONDS:
                     state.save(state_file)
                     last_save = time_module.monotonic()
+
+        if not args.dry_run:
+            state.last_sync = datetime.now().astimezone().isoformat(timespec="seconds")
     finally:
         await conn.close()
         # Save even after an error, so files already imported are not imported again.
