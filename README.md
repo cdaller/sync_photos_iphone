@@ -47,7 +47,7 @@ Examples:
 | `--folder-format FMT` | Folder structure below `--dest`, built from the capture date. Default: `%Y/%m`. See [Folder format](#folder-format). |
 | `--dry-run` | Show what would be done without writing any files or the state file. |
 | `--scan-existing [DIR]` | Hash the files in `DIR` (default: `--dest`) and record them as already imported. |
-| `--prune-state` | Remove hashes of files that are no longer in `--dest` from the state file. |
+| `--prune-state` | Remove entries of files that are no longer in `--dest` from the state file. |
 | `--offline-only` | Run only `--scan-existing` and/or `--prune-state`, without connecting to the iPhone. |
 
 ## How it works
@@ -81,10 +81,29 @@ Absolute paths and `..` are rejected, so files always stay inside `--dest`. Chan
 
 ## State file
 
-`<dest>/.sync_state.json` records what has been imported:
+`<dest>/.sync_state.json` records what has been imported, keyed by the SHA-256 hash of each file:
 
-- `hashes`: SHA-256 hashes of imported files
-- `seen_paths`: device paths with file size (`/DCIM/100APPLE/IMG_0001.HEIC:123456`) for fast skipping without downloading
+```json
+{
+  "version": 2,
+  "files": {
+    "3f9a…c21e": {
+      "local_path": "2026/11/IMG_9803.HEIC",
+      "device_paths": [
+        { "path": "/DCIM/100APPLE/IMG_9803.HEIC", "size": 3143362 }
+      ]
+    }
+  }
+}
+```
+
+- `local_path`: where the file is in the archive, relative to `--dest`. Files indexed by `--scan-existing` from outside `--dest` have an absolute path. `null` means unknown (hashes converted from the old format).
+- `device_paths`: the iPhone files with this hash and their size in bytes. Files whose path and size are listed here are skipped without downloading. A duplicate on the iPhone adds its path to the existing entry.
 
 Deleting the state file causes all files on the iPhone to be downloaded and hashed again. Without it, files that are already in the archive are imported a second time, unless you run `--scan-existing` first.
-`--prune-state` also clears `seen_paths`, so the next sync re-checks every file by hash.
+
+`--prune-state` removes the entries (with their device paths) of files that are no longer in `--dest` and updates `local_path` for files that were moved within `--dest`.
+
+`version` is the format version of the file. An older version is converted automatically; a newer one (written by a newer script) stops the script with an error instead of being overwritten.
+
+A state file in the old format (version 1: `hashes` and `seen_paths` lists, no `version` field) is converted automatically. The old device paths cannot be linked to a hash and are dropped, so those files are downloaded and hashed once more on the next sync; no duplicates are created.

@@ -37,6 +37,8 @@ STILL_EXTS = {".heic", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng"}
 EXIF_DATE_TAGS = {"DateTimeOriginal", "DateTimeDigitized", "DateTime"}
 MAX_PULL_ATTEMPTS = 3
 RECONNECT_DELAY_SECONDS = 2
+# Version of the .sync_state.json format. Increase it on format changes and add a migration in SyncState.load.
+STATE_VERSION = 2
 
 
 def parse_cli_date(value: str, is_end: bool = False) -> datetime:
@@ -49,14 +51,60 @@ def parse_cli_date(value: str, is_end: bool = False) -> datetime:
     return datetime.combine(parsed_date, time.max if is_end else time.min)
 
 
-def load_state(state_file: Path) -> dict:
-    if state_file.exists():
-        return json.loads(state_file.read_text())
-    return {"hashes": [], "seen_paths": []}
+class SyncState:
+    """Imported files keyed by SHA-256 hash, with their archive path and the iPhone paths they came from."""
 
+    def __init__(self, files: dict[str, dict]) -> None:
+        self.files = files
+        # Index (device path, size) -> hash, to skip known files without downloading them.
+        self.seen = {
+            (d["path"], d["size"]): file_hash
+            for file_hash, entry in files.items()
+            for d in entry["device_paths"]
+        }
 
-def save_state(state_file: Path, state: dict) -> None:
-    state_file.write_text(json.dumps(state, indent=2))
+    @classmethod
+    def load(cls, state_file: Path) -> "SyncState":
+        if not state_file.exists():
+            return cls({})
+        data = json.loads(state_file.read_text())
+        version = data.get("version", 1)  # version 1 had no version field
+        if version > STATE_VERSION:
+            raise SystemExit(
+                f"{state_file} has format version {version}, this script supports up to "
+                f"{STATE_VERSION}. Please update the script."
+            )
+        if version == 1:
+            # Version 1 stored hashes and "path:size" strings unlinked; the paths cannot be mapped to a hash.
+            print(f"Converting {state_file} from format version 1 to {STATE_VERSION} "
+                  "(device paths are dropped and re-checked).")
+            data = {
+                "version": 2,
+                "files": {h: {"local_path": None, "device_paths": []} for h in data.get("hashes", [])},
+            }
+        return cls(data["files"])
+
+    def save(self, state_file: Path) -> None:
+        data = {"version": STATE_VERSION, "files": dict(sorted(self.files.items()))}
+        state_file.write_text(json.dumps(data, indent=2))
+
+    def has_hash(self, file_hash: str) -> bool:
+        return file_hash in self.files
+
+    def add_file(self, file_hash: str, local_path: str) -> None:
+        entry = self.files.setdefault(file_hash, {"local_path": None, "device_paths": []})
+        entry["local_path"] = local_path
+
+    def add_device_path(self, file_hash: str, path: str, size: int) -> None:
+        entry = self.files.setdefault(file_hash, {"local_path": None, "device_paths": []})
+        if (path, size) not in self.seen:
+            entry["device_paths"].append({"path": path, "size": size})
+            self.seen[(path, size)] = file_hash
+
+    def remove(self, file_hash: str) -> None:
+        entry = self.files.pop(file_hash)
+        for d in entry["device_paths"]:
+            self.seen.pop((d["path"], d["size"]), None)
 
 
 def sha256_file(path: Path) -> str:
@@ -161,11 +209,11 @@ async def pull_remote_file(conn: AfcConnection, remote_path: str, local_path: Pa
             await conn.reconnect()
 
 
-def collect_local_hashes(scan_dir: Path) -> set[str]:
+def collect_local_hashes(scan_dir: Path) -> dict[str, Path]:
     if not scan_dir.exists():
         raise FileNotFoundError(f"Directory does not exist: {scan_dir}")
 
-    found_hashes = set()
+    found_hashes: dict[str, Path] = {}
     count = 0
     for file_path in scan_dir.rglob("*"):
         if not file_path.is_file() or file_path.name.startswith("."):
@@ -173,40 +221,53 @@ def collect_local_hashes(scan_dir: Path) -> set[str]:
         if file_path.suffix.lower() not in ALLOWED_EXTS:
             continue
 
-        found_hashes.add(sha256_file(file_path))
+        found_hashes.setdefault(sha256_file(file_path), file_path)
         count += 1
         if count % 250 == 0:
             print(f"  Hashed {count} local files...")
     return found_hashes
 
 
-def scan_existing_archive(scan_dir: Path, known_hashes: set[str], dry_run: bool) -> int:
+def archive_path(file_path: Path, dest_dir: Path) -> str:
+    """Path relative to the archive, or absolute for files outside of it."""
+    if file_path.is_relative_to(dest_dir):
+        return str(file_path.relative_to(dest_dir))
+    return str(file_path)
+
+
+def scan_existing_archive(
+    scan_dir: Path, dest_dir: Path, state: SyncState, dry_run: bool
+) -> int:
     print(f"Scanning existing archive at {scan_dir}...")
     found_hashes = collect_local_hashes(scan_dir)
-    new_hashes = found_hashes - known_hashes
-    known_hashes.update(new_hashes)
+    new_hashes = [h for h in found_hashes if not state.has_hash(h)]
+    for file_hash, file_path in found_hashes.items():
+        entry = state.files.get(file_hash)
+        if entry is None or entry["local_path"] is None:
+            state.add_file(file_hash, archive_path(file_path, dest_dir))
 
     prefix = "[DRY RUN] Would index" if dry_run else "Indexed"
     print(f"{prefix} {len(new_hashes)} new unique files from {scan_dir}.")
     return len(new_hashes)
 
 
-def prune_state_hashes(
-    dest_dir: Path, known_hashes: set[str], seen_paths: set[str], dry_run: bool
-) -> int:
+def prune_state_hashes(dest_dir: Path, state: SyncState, dry_run: bool) -> int:
     print(f"Pruning state against files currently in {dest_dir}...")
     active_hashes = collect_local_hashes(dest_dir)
-    stale_hashes = known_hashes - active_hashes
+    stale_hashes = [h for h in state.files if h not in active_hashes]
 
     prefix = "[DRY RUN] Would prune" if dry_run else "Pruned"
     print(
         f"{prefix} {len(stale_hashes)} deleted file hashes "
-        f"(keeping {len(known_hashes & active_hashes)} active hashes)."
+        f"(keeping {len(state.files) - len(stale_hashes)} active hashes)."
     )
 
     if not dry_run:
-        known_hashes.intersection_update(active_hashes)
-        seen_paths.clear()
+        for file_hash in stale_hashes:
+            state.remove(file_hash)
+        for file_hash, file_path in active_hashes.items():
+            if file_hash in state.files:
+                state.add_file(file_hash, archive_path(file_path, dest_dir))
 
     return len(stale_hashes)
 
@@ -215,9 +276,7 @@ async def sync_from_device(
     args: argparse.Namespace,
     dest_dir: Path,
     state_file: Path,
-    state: dict,
-    known_hashes: set[str],
-    seen_paths: set[str],
+    state: SyncState,
 ) -> None:
     print("1. Connecting to iPhone over USB...")
     conn = AfcConnection()
@@ -259,8 +318,8 @@ async def sync_from_device(
 
                 staged_items = []
                 for remote_path, info in items:
-                    path_key = f"{remote_path}:{info.get('st_size', 0)}"
-                    if path_key in seen_paths:
+                    size = int(info.get("st_size", 0))
+                    if (remote_path, size) in state.seen:
                         dup_count += 1
                         continue
 
@@ -269,20 +328,20 @@ async def sync_from_device(
                     await pull_remote_file(conn, remote_path, tmp_file)
 
                     file_hash = sha256_file(tmp_file)
-                    if file_hash in known_hashes:
-                        seen_paths.add(path_key)
+                    if state.has_hash(file_hash):
+                        state.add_device_path(file_hash, remote_path, size)
                         tmp_file.unlink()
                         dup_count += 1
                         continue
 
                     ts = parse_mtime(info)
                     os.utime(tmp_file, (ts, ts))
-                    staged_items.append((tmp_file, filename, ts, file_hash, path_key))
+                    staged_items.append((tmp_file, remote_path, ts, file_hash, size))
 
                 if not staged_items:
                     continue
 
-                primary_file, primary_name, primary_ts, _, _ = staged_items[0]
+                primary_file, primary_remote, primary_ts, _, _ = staged_items[0]
                 capture_dt = get_capture_date(primary_file, primary_ts)
 
                 if (args.date_from and capture_dt < args.date_from) or (
@@ -297,12 +356,12 @@ async def sync_from_device(
                 if not args.dry_run:
                     target_dir.mkdir(parents=True, exist_ok=True)
 
-                base_stem = Path(primary_name).stem
+                base_stem = Path(primary_remote).stem
                 group_exts = [Path(fn).suffix for _, fn, _, _, _ in staged_items]
                 shared_stem = unique_group_stem(target_dir, base_stem, group_exts, planned_paths)
 
-                for tmp_file, orig_name, ts, file_hash, path_key in staged_items:
-                    ext = Path(orig_name).suffix
+                for tmp_file, remote_path, ts, file_hash, size in staged_items:
+                    ext = Path(remote_path).suffix
                     final_path = target_dir / f"{shared_stem}{ext}"
                     display_path = os.path.join(args.dest, final_path.relative_to(dest_dir))
                     planned_paths.add(final_path)
@@ -313,8 +372,8 @@ async def sync_from_device(
                     else:
                         shutil.move(str(tmp_file), str(final_path))
                         os.utime(final_path, (ts, ts))
-                        known_hashes.add(file_hash)
-                        seen_paths.add(path_key)
+                        state.add_file(file_hash, archive_path(final_path, dest_dir))
+                        state.add_device_path(file_hash, remote_path, size)
                         print(f"Saved: {display_path}")
 
                     new_count += 1
@@ -322,9 +381,7 @@ async def sync_from_device(
         await conn.close()
         # Save even after an error, so files already imported are not imported again.
         if not args.dry_run:
-            state["hashes"] = sorted(known_hashes)
-            state["seen_paths"] = sorted(seen_paths)
-            save_state(state_file, state)
+            state.save(state_file)
 
     action_word = "Would import" if args.dry_run else "Imported"
     print(
@@ -400,12 +457,10 @@ def main() -> None:
     if not args.dry_run:
         dest_dir.mkdir(parents=True, exist_ok=True)
 
-    state = load_state(state_file)
-    known_hashes = set(state["hashes"])
-    seen_paths = set(state["seen_paths"])
+    state = SyncState.load(state_file)
 
     if args.prune_state:
-        prune_state_hashes(dest_dir, known_hashes, seen_paths, args.dry_run)
+        prune_state_hashes(dest_dir, state, args.dry_run)
 
     if args.scan_existing is not None:
         scan_target = (
@@ -413,18 +468,16 @@ def main() -> None:
             if args.scan_existing == DEFAULT_DEST_DIR
             else args.scan_existing.expanduser().resolve()
         )
-        scan_existing_archive(scan_target, known_hashes, args.dry_run)
+        scan_existing_archive(scan_target, dest_dir, state, args.dry_run)
 
     if (args.prune_state or args.scan_existing is not None) and not args.dry_run:
-        state["hashes"] = sorted(known_hashes)
-        state["seen_paths"] = sorted(seen_paths)
-        save_state(state_file, state)
+        state.save(state_file)
 
     if args.offline_only:
         return
 
     asyncio.run(
-        sync_from_device(args, dest_dir, state_file, state, known_hashes, seen_paths)
+        sync_from_device(args, dest_dir, state_file, state)
     )
 
 
