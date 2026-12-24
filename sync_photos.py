@@ -307,13 +307,13 @@ async def sync_from_device(
 
                     if args.dry_run:
                         tmp_file.unlink()
-                        print(f"[DRY RUN] Would save: {final_path.relative_to(dest_dir)}")
+                        print(f"[DRY RUN] Would save: {final_path}")
                     else:
                         shutil.move(str(tmp_file), str(final_path))
                         os.utime(final_path, (ts, ts))
                         known_hashes.add(file_hash)
                         seen_paths.add(path_key)
-                        print(f"Saved: {final_path.relative_to(dest_dir)}")
+                        print(f"Saved: {final_path}")
 
                     new_count += 1
     finally:
