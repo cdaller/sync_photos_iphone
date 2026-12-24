@@ -31,10 +31,10 @@ Examples:
 ./sync_photos.py --folder-format "%Y/%m/%d"
 
 # Index an existing photo collection so its files are not imported again (no iPhone needed)
-./sync_photos.py --scan-existing ~/Pictures/OldPhotos --offline-only
+./sync_photos.py --scan-existing ~/Pictures/OldPhotos
 
 # Forget files that were deleted from the archive, so they can be imported again
-./sync_photos.py --prune-state --offline-only
+./sync_photos.py --prune-state
 ```
 
 ## Options
@@ -46,9 +46,10 @@ Examples:
 | `--date-to YYYY-MM-DD` | Only import photos taken on or before this date. |
 | `--folder-format FMT` | Folder structure below `--dest`, built from the capture date. Default: `%Y/%m`. See [Folder format](#folder-format). |
 | `--dry-run` | Show what would be done without writing any files or the state file. |
-| `--scan-existing [DIR]` | Hash the files in `DIR` (default: `--dest`) and record them as already imported. |
-| `--prune-state` | Remove entries of files that are no longer in `--dest` from the state file. |
-| `--offline-only` | Run only `--scan-existing` and/or `--prune-state`, without connecting to the iPhone. |
+| `--scan-existing [DIR]` | Hash the files in `DIR` (default: `--dest`) and record them as already imported. Does not sync. |
+| `--prune-state` | Remove entries of files that are no longer in `--dest` from the state file. Does not sync. |
+
+`--scan-existing` and `--prune-state` are maintenance runs: they work without the iPhone and exit afterwards. Run the script again without them to sync.
 
 ## How it works
 

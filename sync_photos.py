@@ -482,12 +482,18 @@ def main() -> None:
         type=Path,
         nargs="?",
         const=DEFAULT_DEST_DIR,
-        help="Hash existing local photos (defaults to --dest if no path given) to prevent re-importing.",
+        help=(
+            "Hash existing local photos (defaults to --dest if no path given) to prevent "
+            "re-importing. Does not connect to the iPhone."
+        ),
     )
     parser.add_argument(
         "--prune-state",
         action="store_true",
-        help="Remove hashes from .sync_state.json for files no longer present in --dest.",
+        help=(
+            "Remove entries from .sync_state.json for files no longer present in --dest. "
+            "Does not connect to the iPhone."
+        ),
     )
     parser.add_argument(
         "--folder-format",
@@ -497,11 +503,6 @@ def main() -> None:
             "'/' creates subfolders, an empty string stores all files directly in --dest "
             f"(default: {DEFAULT_FOLDER_FORMAT.replace('%', '%%')})."
         ),
-    )
-    parser.add_argument(
-        "--offline-only",
-        action="store_true",
-        help="Run --scan-existing and/or --prune-state without connecting to an iPhone.",
     )
     args = parser.parse_args()
 
@@ -531,10 +532,10 @@ def main() -> None:
         )
         scan_existing_archive(scan_target, dest_dir, state, args.dry_run)
 
-    if (args.prune_state or args.scan_existing is not None) and not args.dry_run:
-        state.save(state_file)
-
-    if args.offline_only:
+    # --prune-state and --scan-existing are maintenance runs and do not sync from the iPhone.
+    if args.prune_state or args.scan_existing is not None:
+        if not args.dry_run:
+            state.save(state_file)
         return
 
     try:
