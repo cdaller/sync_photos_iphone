@@ -24,7 +24,7 @@ import time as time_module
 
 from PIL import ExifTags, Image
 from pillow_heif import register_heif_opener
-from pymobiledevice3.exceptions import AfcException, ConnectionTerminatedError
+from pymobiledevice3.exceptions import AfcException, ConnectionTerminatedError, NoDeviceConnectedError
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.afc import AfcService
 
@@ -44,6 +44,10 @@ STILL_EXTS = {".heic", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng"}
 EXIF_DATE_TAGS = {"DateTimeOriginal", "DateTimeDigitized", "DateTime"}
 MAX_PULL_ATTEMPTS = 3
 RECONNECT_DELAY_SECONDS = 2
+# How long to wait for the iPhone to show up again after the USB connection dropped.
+RECONNECT_TIMEOUT_SECONDS = 60
+# Errors that mean the connection to the iPhone was lost during a transfer.
+CONNECTION_LOST_ERRORS = (ConnectionTerminatedError, NoDeviceConnectedError, ConnectionError)
 # Version of the .sync_state.json format. Increase it on format changes and add a migration in SyncState.load.
 STATE_VERSION = 2
 STATE_SAVE_INTERVAL_SECONDS = 10
@@ -245,9 +249,17 @@ class AfcConnection:
             self.afc = None
 
     async def reconnect(self) -> None:
+        """Connect again; waits while the iPhone is gone from USB (e.g. after a USB reset)."""
         await self.close()
-        await asyncio.sleep(RECONNECT_DELAY_SECONDS)
-        await self.connect()
+        deadline = time_module.monotonic() + RECONNECT_TIMEOUT_SECONDS
+        while True:
+            await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+            try:
+                await self.connect()
+                return
+            except NoDeviceConnectedError:
+                if time_module.monotonic() >= deadline:
+                    raise
 
 
 async def pull_remote_file(conn: AfcConnection, remote_path: str, local_path: Path) -> None:
@@ -255,12 +267,13 @@ async def pull_remote_file(conn: AfcConnection, remote_path: str, local_path: Pa
         try:
             await conn.afc.pull(remote_path, str(local_path), progress_bar=False)
             return
-        except ConnectionTerminatedError:
+        except CONNECTION_LOST_ERRORS:
             if attempt == MAX_PULL_ATTEMPTS:
                 raise
             print(
-                f"  Connection lost while reading {remote_path}, "
-                f"reconnecting (attempt {attempt + 1}/{MAX_PULL_ATTEMPTS})..."
+                f"  Connection lost while reading {remote_path}, waiting up to "
+                f"{RECONNECT_TIMEOUT_SECONDS} s for the iPhone to reconnect "
+                f"(attempt {attempt + 1}/{MAX_PULL_ATTEMPTS})..."
             )
             await conn.reconnect()
 
@@ -674,6 +687,13 @@ def main() -> None:
         saved = "" if args.dry_run else " The state of all files imported so far was saved."
         print(f"\nSync stopped.{saved}")
         sys.exit(130)
+    except NoDeviceConnectedError:
+        saved = "" if args.dry_run else " Files imported so far are saved."
+        print(
+            f"\nNo iPhone found.{saved} Connect the iPhone by USB, unlock it, "
+            "tap \"Trust\" if asked and start the sync again."
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":
