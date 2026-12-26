@@ -29,6 +29,8 @@ FOLDER_FORMATS = [
     ("All in one folder", ""),
 ]
 EXIT_STOPPED = 130
+# Line printed by sync_photos.py after connecting, followed by the iPhone's name, model and iOS version.
+CONNECTED_PREFIX = "Connected to "
 
 
 def load_settings() -> dict:
@@ -212,6 +214,7 @@ class App:
                                  "Install it from https://docs.astral.sh/uv/")
             return
         self.syncing = syncing
+        self.device: str | None = None
         self.save()
         self.clear_log()
         self.set_running(status)
@@ -241,11 +244,14 @@ class App:
                 self.finished(self.proc.wait())
                 return
             self.append_log(line)
+            if line.strip().startswith(CONNECTED_PREFIX):
+                self.device = line.strip().removeprefix(CONNECTED_PREFIX)
+                self.status.set(f"Syncing from {self.device}…")
 
     def finished(self, code: int) -> None:
         self.proc = None
         if code == 0:
-            self.set_idle("Done.")
+            self.set_idle(f"Done. Synced from {self.device}." if self.device else "Done.")
         elif code in (EXIT_STOPPED, -signal.SIGINT):
             self.set_idle("Stopped. Everything copied so far is kept; the next sync continues from there.")
         else:
