@@ -192,7 +192,8 @@ class App:
             if end:
                 args += ["--date-to", end]
         args += ["--folder-format", self.folder_format.get()]
-        self.run(args, "Syncing from the iPhone…", syncing=True)
+        verb = "Previewing" if self.dry_run.get() else "Syncing"
+        self.run(args, f"{verb} from the iPhone…", syncing=True)
 
     def start_rescan(self) -> None:
         args = self.common_args()
@@ -214,6 +215,7 @@ class App:
                                  "Install it from https://docs.astral.sh/uv/")
             return
         self.syncing = syncing
+        self.preview = self.dry_run.get()
         self.device: str | None = None
         self.save()
         self.clear_log()
@@ -246,12 +248,14 @@ class App:
             self.append_log(line)
             if line.strip().startswith(CONNECTED_PREFIX):
                 self.device = line.strip().removeprefix(CONNECTED_PREFIX)
-                self.status.set(f"Syncing from {self.device}…")
+                verb = "Previewing" if self.preview else "Syncing"
+                self.status.set(f"{verb} from {self.device}…")
 
     def finished(self, code: int) -> None:
         self.proc = None
         if code == 0:
-            self.set_idle(f"Done. Synced from {self.device}." if self.device else "Done.")
+            verb = "Previewed" if self.preview else "Synced"
+            self.set_idle(f"Done. {verb} from {self.device}." if self.device else "Done.")
         elif code in (EXIT_STOPPED, -signal.SIGINT):
             self.set_idle("Stopped. Everything copied so far is kept; the next sync continues from there.")
         else:
