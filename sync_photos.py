@@ -24,7 +24,12 @@ import time as time_module
 
 from PIL import ExifTags, Image
 from pillow_heif import register_heif_opener
-from pymobiledevice3.exceptions import AfcException, ConnectionTerminatedError, NoDeviceConnectedError
+from pymobiledevice3.exceptions import (
+    AfcException,
+    AfcFileNotFoundError,
+    ConnectionTerminatedError,
+    NoDeviceConnectedError,
+)
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.afc import AfcService
 
@@ -42,7 +47,8 @@ MUTATIONS_ROOT = "/PhotoData/Mutations/DCIM"
 EDITED_SUFFIX = "_edited"
 STILL_EXTS = {".heic", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng"}
 EXIF_DATE_TAGS = {"DateTimeOriginal", "DateTimeDigitized", "DateTime"}
-MAX_PULL_ATTEMPTS = 3
+# Attempts per request to the iPhone (list, stat, download) when the connection drops.
+MAX_ATTEMPTS = 3
 RECONNECT_DELAY_SECONDS = 2
 # How long to wait for the iPhone to show up again after the USB connection dropped.
 RECONNECT_TIMEOUT_SECONDS = 60
@@ -193,36 +199,43 @@ def unique_group_stem(
     return candidate_stem
 
 
-async def walk_dcim(afc: AfcService, remote_dir: str = "/DCIM"):
-    for entry in await afc.listdir(remote_dir):
+async def walk_dcim(conn: "AfcConnection", remote_dir: str = "/DCIM"):
+    for entry in await conn.listdir(remote_dir):
         if entry in (".", ".."):
             continue
         full_path = f"{remote_dir}/{entry}"
-        info = await afc.stat(full_path)
+        try:
+            info = await conn.stat(full_path)
+        except AfcFileNotFoundError:
+            continue  # deleted on the iPhone (or moved to iCloud) since the listing
         if info.get("st_ifmt") == "S_IFDIR":
-            async for item in walk_dcim(afc, full_path):
+            async for item in walk_dcim(conn, full_path):
                 yield item
         else:
             yield full_path, info
 
 
-async def walk_edits(afc: AfcService):
+async def walk_edits(conn: "AfcConnection"):
     """Yield (original folder, original stem, remote path, info) for each edited version on the device."""
     try:
-        folders = await afc.listdir(MUTATIONS_ROOT)
+        folders = await conn.listdir(MUTATIONS_ROOT)
     except AfcException:
         return
     for folder in folders:
-        for stem in await afc.listdir(f"{MUTATIONS_ROOT}/{folder}"):
+        for stem in await conn.listdir(f"{MUTATIONS_ROOT}/{folder}"):
             adjustments_dir = f"{MUTATIONS_ROOT}/{folder}/{stem}/Adjustments"
             try:
-                names = await afc.listdir(adjustments_dir)
+                names = await conn.listdir(adjustments_dir)
             except AfcException:
                 continue
             for name in names:
                 if Path(name).stem == "FullSizeRender" and Path(name).suffix.lower() in ALLOWED_EXTS:
                     remote_path = f"{adjustments_dir}/{name}"
-                    yield f"/DCIM/{folder}", stem, remote_path, await afc.stat(remote_path)
+                    try:
+                        info = await conn.stat(remote_path)
+                    except AfcFileNotFoundError:
+                        continue
+                    yield f"/DCIM/{folder}", stem, remote_path, info
 
 
 class AfcConnection:
@@ -261,21 +274,37 @@ class AfcConnection:
                 if time_module.monotonic() >= deadline:
                     raise
 
+    async def _retry(self, operation, remote_path: str):
+        """Run operation(afc); if the connection drops, reconnect and run it again."""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return await operation(self.afc)
+            except CONNECTION_LOST_ERRORS:
+                if attempt == MAX_ATTEMPTS:
+                    raise
+                print(
+                    f"  Connection lost while reading {remote_path}, waiting up to "
+                    f"{RECONNECT_TIMEOUT_SECONDS} s for the iPhone to reconnect "
+                    f"(attempt {attempt + 1}/{MAX_ATTEMPTS})..."
+                )
+                await self.reconnect()
 
-async def pull_remote_file(conn: AfcConnection, remote_path: str, local_path: Path) -> None:
-    for attempt in range(1, MAX_PULL_ATTEMPTS + 1):
+    async def listdir(self, remote_path: str) -> list[str]:
+        return await self._retry(lambda afc: afc.listdir(remote_path), remote_path)
+
+    async def stat(self, remote_path: str) -> dict:
+        return await self._retry(lambda afc: afc.stat(remote_path), remote_path)
+
+    async def pull(self, remote_path: str, local_path: Path) -> bool:
+        """Download a file; False if it is no longer on the iPhone."""
         try:
-            await conn.afc.pull(remote_path, str(local_path), progress_bar=False)
-            return
-        except CONNECTION_LOST_ERRORS:
-            if attempt == MAX_PULL_ATTEMPTS:
-                raise
-            print(
-                f"  Connection lost while reading {remote_path}, waiting up to "
-                f"{RECONNECT_TIMEOUT_SECONDS} s for the iPhone to reconnect "
-                f"(attempt {attempt + 1}/{MAX_PULL_ATTEMPTS})..."
+            await self._retry(
+                lambda afc: afc.pull(remote_path, str(local_path), progress_bar=False), remote_path
             )
-            await conn.reconnect()
+        except AfcFileNotFoundError:
+            print(f"Skipped, no longer on the iPhone: {remote_path}")
+            return False
+        return True
 
 
 def collect_local_hashes(scan_dir: Path) -> dict[str, Path]:
@@ -366,7 +395,7 @@ async def sync_from_device(
     last_save = time_module.monotonic()
     try:
         groups = defaultdict(list)
-        async for remote_path, info in walk_dcim(conn.afc, "/DCIM"):
+        async for remote_path, info in walk_dcim(conn, "/DCIM"):
             p = Path(remote_path)
             if p.suffix.lower() not in ALLOWED_EXTS:
                 continue
@@ -374,7 +403,7 @@ async def sync_from_device(
             groups[group_key].append((remote_path, info))
 
         edits = defaultdict(list)
-        async for folder, stem, remote_path, info in walk_edits(conn.afc):
+        async for folder, stem, remote_path, info in walk_edits(conn):
             edits[(folder, stem.upper())].append((remote_path, info))
 
         new_count = 0
@@ -414,7 +443,8 @@ async def sync_from_device(
 
                     filename = Path(remote_path).name
                     tmp_file = tmp_root / filename
-                    await pull_remote_file(conn, remote_path, tmp_file)
+                    if not await conn.pull(remote_path, tmp_file):
+                        continue
 
                     file_hash = sha256_file(tmp_file)
                     if state.has_hash(file_hash):
@@ -542,7 +572,8 @@ async def sync_from_device(
                     final_path = original.parent / f"{original.stem}{EDITED_SUFFIX}{ext}"
                     display_path = os.path.join(args.dest, final_path.relative_to(dest_dir))
                     tmp_file = tmp_root / final_path.name
-                    await pull_remote_file(conn, remote_path, tmp_file)
+                    if not await conn.pull(remote_path, tmp_file):
+                        continue
                     file_hash = sha256_file(tmp_file)
 
                     if state.has_hash(file_hash) or (
@@ -687,10 +718,14 @@ def main() -> None:
         saved = "" if args.dry_run else " The state of all files imported so far was saved."
         print(f"\nSync stopped.{saved}")
         sys.exit(130)
-    except NoDeviceConnectedError:
+    except CONNECTION_LOST_ERRORS as exc:
+        problem = (
+            "No iPhone found." if isinstance(exc, NoDeviceConnectedError)
+            else "The connection to the iPhone was lost."
+        )
         saved = "" if args.dry_run else " Files imported so far are saved."
         print(
-            f"\nNo iPhone found.{saved} Connect the iPhone by USB, unlock it, "
+            f"\n{problem}{saved} Connect the iPhone by USB, unlock it, "
             "tap \"Trust\" if asked and start the sync again."
         )
         sys.exit(1)
