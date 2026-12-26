@@ -226,9 +226,14 @@ class AfcConnection:
 
     def __init__(self) -> None:
         self.afc: AfcService | None = None
+        self.device_label = ""
 
     async def connect(self) -> None:
         lockdown = await create_using_usbmux()
+        name = lockdown.short_info.get("DeviceName") or "iPhone"
+        model = lockdown.display_name or lockdown.short_info.get("ProductType")
+        details = ", ".join(filter(None, [model, f"iOS {lockdown.product_version}"]))
+        self.device_label = f'"{name}" ({details})'
         afc = AfcService(lockdown)
         await afc.__aenter__()
         self.afc = afc
@@ -344,6 +349,7 @@ async def sync_from_device(
 
     conn = AfcConnection()
     await conn.connect()
+    print(f"   Connected to {conn.device_label}")
     last_save = time_module.monotonic()
     try:
         groups = defaultdict(list)
